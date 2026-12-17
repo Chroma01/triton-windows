@@ -7,7 +7,7 @@ from itertools import product
 
 import triton
 import triton.language as tl
-from triton import CompilationError
+from triton import CompilationError, knobs
 
 from triton._internal_testing import (
     assert_no_collectives_in_ptx_loop,
@@ -5228,6 +5228,39 @@ def test_packed_arith(op, dtype):
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("packed", [False, True])
+def test_packed_exp2(dtype, packed):
+
+    @gluon.jit
+    def kernel(inp_ptr, out_ptr, PACKED: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([2 if PACKED else 1], [32], [4], [0])
+        offsets = ttgl.arange(0, 256 if PACKED else 128, layout=layout)
+        value = ttgl.load(inp_ptr + offsets)
+        result = ttgl.exp2(value)
+        ttgl.static_assert(result.dtype == value.dtype)
+        ttgl.store(out_ptr + offsets, result)
+
+    inp = torch.linspace(-4.0, 4.0, 256 if packed else 128, dtype=torch.float32, device="cuda").to(dtype)
+    special = torch.tensor(
+        [-float("inf"), float("inf"), float("nan"), -150.0, -128.0, -126.0, -25.0, -24.0], dtype=dtype, device="cuda")
+    inp[:special.numel()].copy_(special)
+    out = torch.empty_like(inp)
+    compiled = kernel[(1, )](inp, out, packed)
+
+    reference = torch.exp2(inp.to(device="cpu", dtype=torch.float32)).to(device="cuda", dtype=dtype)
+    if dtype == torch.bfloat16:
+        reference = torch.where(reference.abs() < torch.finfo(dtype).tiny, 0.0, reference)
+    tolerance = 2e-3 if dtype == torch.float16 else 1e-2
+    torch.testing.assert_close(reference, out, atol=0, rtol=tolerance, equal_nan=True)
+
+    mnemonic = "ex2.approx.f16" if dtype == torch.float16 else "ex2.approx.ftz.bf16"
+    assert (mnemonic + "x2" if packed else mnemonic) in compiled.asm["ptx"]
+    if not packed:
+        assert mnemonic + "x2" not in compiled.asm["ptx"]
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("op", ["min", "max"])
 def test_packed_arith_minmax_special_values(op, dtype):
 
@@ -6062,7 +6095,9 @@ def _fp6_mma_tile(a_desc, b_desc, sa, sb, out, A_FMT: ttgl.constexpr, B_FMT: ttg
 @pytest.mark.parametrize("a_fmt,b_fmt", [("e4m3", "e2m3"), ("e4m3", "e3m2"), ("e2m3", "e3m2")])
 @pytest.mark.parametrize("mx", [False, True], ids=["fp6", "mxfp6"])
 @pytest.mark.parametrize("transpose_b", [True, False], ids=["transposed_b", "b"])
-def test_fp6_tma_mma_operand(a_fmt, b_fmt, mx, transpose_b):
+@pytest.mark.parametrize("instrumentation", ["", "consan"])
+def test_fp6_tma_mma_operand(a_fmt, b_fmt, mx, transpose_b, instrumentation, fresh_knobs):
+    fresh_knobs.compilation.instrumentation_mode = instrumentation
     a = torch.randint(-2, 3, (128, 128), device="cuda").to(torch.float8_e4m3fn)
     codes = torch.randint(0, 64, (128, 128), device="cuda", dtype=torch.int32)
     packed = ttgl.NVMMASharedLayout(128, 8, padding="b6x16_p32")
@@ -7008,10 +7043,10 @@ def test_shared_subslice_two_ctas(op, skewed):
         expected = inp.clone()
         if op == "store":
             expected[2:4] = values
-            assert "st.shared::cluster" in ptx
+            assert ("st.shared::cluster" if skewed else "st.relaxed.cluster.shared::cluster") in ptx
         elif op == "scatter":
             expected[2:4] = values.reshape(2, 16, 2).flip(-1).reshape(2, 32)
-            assert "st.shared::cluster" in ptx
+            assert "st.relaxed.cluster.shared::cluster" in ptx
         else:
             expected[2:4] += values + 1
             assert re.search(r"\batom\.[^;]*shared::cluster\.[^;]*add\.u32", ptx)
@@ -7711,6 +7746,22 @@ def scatter_2d_kernel(
     # Read back the result
     result = smem.load(layout=layout_2d)
     ttgl.store(output_ptr + offsets_2d, result)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="Requires CUDA PTX")
+@pytest.mark.parametrize("axis", [0, 1])
+def test_shared_scatter_writer_layout(axis, device):
+    # Each lane owns a row. Dynamic column indices stay within that row,
+    # whereas dynamic row indices can send two lanes to the same address.
+    layout = ttgl.BlockedLayout([1, 1], [32, 1], [1, 1], [1, 0])
+    shared = ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    values = torch.arange(128, dtype=torch.float32, device=device).reshape(32, 4)
+    indices = torch.arange(values.size(axis), dtype=torch.int32, device=device).flip(0)
+    indices = (indices[:, None] if axis == 0 else indices).expand_as(values).contiguous()
+    output = torch.empty_like(values)
+    compiled = scatter_2d_kernel[(1, )](indices, values, output, 32, 4, axis, layout, shared, num_warps=1)
+    torch.testing.assert_close(output, values.flip(axis))
+    assert ("st.relaxed.cta.shared" in compiled.asm["ptx"]) == (axis == 0)
 
 
 @pytest.mark.parametrize("N,M,axis", [(32, 32, 0), (32, 32, 1)])
@@ -9513,8 +9564,11 @@ def wait_for_tma_validcheck_data_update_request(flag_ptr):
 
 
 @pytest.mark.skipif(not is_rubin(), reason="Requires Rubin")
-@pytest.mark.parametrize("report_validity", ["per_16B_fp16", "per_16B_fp8", "per_elem_1B", "per_16B_fp4"])
-def test_tma_validcheck(report_validity):
+@pytest.mark.parametrize("dtype",
+                         [ttgl.float32, ttgl.float16, ttgl.bfloat16, ttgl.float8e4nv, ttgl.float4e2m1x2, ttgl.uint8])
+def test_tma_validcheck(dtype):
+    if dtype == ttgl.float4e2m1x2 and "consan" in knobs.compilation.instrumentation_mode.split(","):
+        pytest.skip("ConSan allocation initialization does not support native packed FP4")
 
     @gluon.jit
     def tma_warp(input_ptr, need_update_ptr, smem, bar, XBLOCK: ttgl.constexpr, REPORT_VALIDITY: ttgl.constexpr):
@@ -9599,34 +9653,30 @@ def test_tma_validcheck(report_validity):
 
         rubin.mbarrier.invalidate(bar)
 
-    if report_validity == "per_16B_fp16":
-        element_bitwidth = 16
+    report_validity = "auto"
+    element_bitwidth = dtype.primitive_bitwidth
+    if dtype in (ttgl.float32, ttgl.float16, ttgl.bfloat16):
         xblock = 16
-        input_tensor = -torch.zeros((xblock, xblock), device="cuda", dtype=torch.float16)
+        torch_dtype = {ttgl.float32: torch.float32, ttgl.float16: torch.float16, ttgl.bfloat16: torch.bfloat16}[dtype]
+        input_tensor = -torch.zeros((xblock, xblock), device="cuda", dtype=torch_dtype)
         valid_input = torch.ones_like(input_tensor)
-        dtype = ttgl.float16
-    elif report_validity == "per_16B_fp8":
-        element_bitwidth = 8
+    elif dtype == ttgl.float8e4nv:
         xblock = 32
         invalid_fp32 = -torch.zeros((xblock, xblock), device="cuda", dtype=torch.float32)
         input_tensor = invalid_fp32.to(torch.float8_e4m3fn)
         valid_input = torch.ones((xblock, xblock), device="cuda", dtype=torch.float32).to(torch.float8_e4m3fn)
-        dtype = ttgl.float8e4nv
-    elif report_validity == "per_16B_fp4":
-        element_bitwidth = 8
+    elif dtype == ttgl.float4e2m1x2:
         xblock = 32
         invalid_fp32 = -torch.zeros((xblock, xblock * 2), dtype=torch.float32)
         input_tensor = MXFP4Tensor(invalid_fp32).to_packed_tensor(1).to("cuda")
         valid_input = MXFP4Tensor(torch.ones((xblock, xblock * 2), dtype=torch.float32)).to_packed_tensor(1).to("cuda")
-        dtype = ttgl.uint8
-    elif report_validity == "per_elem_1B":
-        element_bitwidth = 8
+    elif dtype == ttgl.uint8:
+        report_validity = "full"
         xblock = 32
         input_tensor = torch.full((xblock, xblock), 255, dtype=torch.uint8, device="cuda")
         valid_input = torch.ones((xblock, xblock), dtype=torch.uint8, device="cuda")
-        dtype = ttgl.uint8
     else:
-        raise AssertionError(f"unsupported validity mode: {report_validity}")
+        raise AssertionError(f"unsupported dtype: {dtype}")
 
     output = torch.empty_like(input_tensor)
     smem_layout = ttgl.NVMMASharedLayout(
@@ -9643,10 +9693,10 @@ def test_tma_validcheck(report_validity):
     triton.set_allocator(alloc_fn)
     need_update = torch.zeros((1, ), device="cuda", dtype=torch.int32)
     kernel[(1, )](
-        input_tensor,
-        valid_input,
+        triton.reinterpret(input_tensor, dtype),
+        triton.reinterpret(valid_input, dtype),
         need_update,
-        output,
+        triton.reinterpret(output, dtype),
         xblock,
         smem_layout,
         dtype,
@@ -9861,7 +9911,7 @@ def test_tma_validcheck_multi_stage(num_stages, num_blocks, retry_warps):
             rubin.mbarrier.invalidate(bar_full.index(i))
             rubin.mbarrier.invalidate(bar_empty.index(i))
 
-    report_validity = "per_16B_fp16"
+    report_validity = "auto"
     element_bitwidth = 16
     block_size = 128
     num_elems = num_blocks * block_size

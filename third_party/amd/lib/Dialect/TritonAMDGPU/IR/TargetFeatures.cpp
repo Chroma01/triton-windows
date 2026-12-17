@@ -285,14 +285,12 @@ bool TargetFeatures::supportMaximumMinimum() const {
          getISAFamily() == ISAFamily::CDNA5;
 }
 
-bool TargetFeatures::supportDppBroadcast() const {
+bool TargetFeatures::supportDppCrossRow() const {
   switch (getISAFamily()) {
   case ISAFamily::CDNA2:
   case ISAFamily::CDNA3:
   case ISAFamily::CDNA4:
     return true;
-  case ISAFamily::CDNA5:
-    return false;
   default:
     return false;
   }
@@ -315,6 +313,17 @@ bool TargetFeatures::supportsCvtPkScalePk8Block16() const {
   return supportsCvtPkScalePk8() && !isGFX1250Strict();
 }
 
+bool TargetFeatures::supportsCvtFp8Fnuz() const { return isCDNA3(); }
+
+bool TargetFeatures::supportsCvtFp8Ocp() const {
+  return getISAFamily() == ISAFamily::RDNA4m ||
+         getISAFamily() == ISAFamily::RDNA4;
+}
+
+bool TargetFeatures::supportsCvtPkFp32ToFp16Bf16() const {
+  return isCDNA4() || isCDNA5();
+}
+
 ArrayRef<StringRef> TargetFeatures::getUnsupportedWmmaFeatures() const {
   static const StringRef kGFX1250Strict[] = {kWmmaRestrictedInstsFeature};
   if (isGFX1250Strict())
@@ -323,7 +332,7 @@ ArrayRef<StringRef> TargetFeatures::getUnsupportedWmmaFeatures() const {
 }
 
 bool TargetFeatures::supportsHwScaledUpcast() const {
-  return getISAFamily() == ISAFamily::CDNA4 || supportsCvtPkScalePk8Upcast();
+  return supportsCvtPkScalePk2() || supportsCvtPkScalePk8Upcast();
 }
 
 bool TargetFeatures::supportsHwScaledDowncast() const {

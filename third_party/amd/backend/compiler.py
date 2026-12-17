@@ -477,6 +477,11 @@ class HIPBackend(BaseBackend):
         return f"hip:{options.arch}"
 
     def parse_options(self, opts) -> Any:
+        # The GSan allocator supports HIP, but the device runtime and
+        # instrumentation enablement are WIP.
+        if is_enabled(opts, "gsan"):
+            raise ValueError("GSan instrumentation support on the AMD backend is WIP")
+
         # Enable debug mode for ConSan, so device-side assertions are not optimized out
         if is_enabled(opts, "consan"):
             opts["debug"] = True
@@ -528,13 +533,12 @@ class HIPBackend(BaseBackend):
 
     @staticmethod
     def is_within_2gb(arg):
-        MAX_INT_32 = 2**31 - 1
         if hasattr(arg, "ptr_range"):
-            return arg.ptr_range() <= MAX_INT_32
+            return arg.ptr_range() <= amd.DEFAULT_BUFFER_SIZE_BYTES
         # Recognize torch.Tensor subclasses without importing torch during compilation.
         is_torch_tensor = any(cls.__module__ == "torch" and cls.__qualname__ == "Tensor" for cls in type(arg).__mro__)
         if is_torch_tensor and hasattr(arg, "untyped_storage"):
-            return arg.untyped_storage().size() <= MAX_INT_32
+            return arg.untyped_storage().size() <= amd.DEFAULT_BUFFER_SIZE_BYTES
         return False
 
     @staticmethod
@@ -597,6 +601,8 @@ class HIPBackend(BaseBackend):
         use_async_copy = is_async_copy_enabled(options.base_arch)
         use_block_pingpong = is_pingpong_schedule_enabled(options.arch, use_async_copy)
         amd.passes.ttgpuir.add_optimize_descriptor_encoding(pm)
+        if amd.supports_tdm(options.arch):
+            amd.passes.ttgpuir.add_expand_tdm_reduce(pm)
         amd.passes.ttgpuir.add_schedule_loops(pm, options.num_stages)
         amd.passes.ttgpuir.add_pipeline(pm, use_async_copy, use_block_pingpong)
         if use_async_copy:
@@ -685,6 +691,7 @@ class HIPBackend(BaseBackend):
             passes.gluon.add_canonicalizer(pm)
             passes.common.add_cse(pm)
         passes.ttgpuir.add_allocate_global_scratch_memory(pm)
+        amd.passes.ttgpuir.add_lower_global_reduce(pm)
         ## __HIP_FTZ is used to control the denorm flushing behavior of exp2 op as follows:
         ## 1. If __HIP_FTZ = 1, exp2 flushes denorms in input and output regardless
         ##    of the value of kernel arg `allow_flush_denorm`.
